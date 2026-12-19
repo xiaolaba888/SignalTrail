@@ -150,6 +150,7 @@ async function hydrateTabFromUrl(tabId: number, state: TabState): Promise<TabSta
       currentTool: hit.tool.id,
       currentToolDomain: hit.action === 'site' ? hit.domain : undefined,
       currentQuery: hit.action === 'keyword' ? hit.keyword?.key : undefined,
+      currentToolKeywords: hit.action === 'keyword' ? (hit.keywords?.map((k) => k.key) ?? (hit.keyword ? [hit.keyword.key] : undefined)) : undefined,
     }
   }
   const serp = parseGoogleSearch(live.url)
@@ -215,15 +216,26 @@ async function handleToolPage(
 ): Promise<void> {
   const toolId = hit.tool.id
   const sameTool = tab.currentTool === toolId
+  const hitKeywords =
+    hit.action === 'keyword' ? (hit.keywords?.length ? hit.keywords : hit.keyword ? [hit.keyword] : []) : []
+  const currentKeywords = tab.currentToolKeywords ?? (tab.currentQuery ? [tab.currentQuery] : [])
+  const currentSet = new Set(currentKeywords)
+  const newKeywords = sameTool ? hitKeywords.filter((k) => !currentSet.has(k.key)) : hitKeywords
 
-  // 同一工具内重复：同一个关键词换筛选条件、同一网站切换分析子页、或仍在工具其他页内切换，只更新网址
+  // 同一工具内重复：同一个（或同一组）关键词换筛选条件、删掉对比词但无新词、同一网站切换分析子页、或仍在工具其他页内切换，只更新网址
   const repeat =
     sameTool &&
-    ((hit.action === 'keyword' && tab.currentQuery === hit.keyword!.key) ||
+    ((hit.action === 'keyword' && newKeywords.length === 0) ||
       (hit.action === 'site' && tab.currentToolDomain === hit.domain) ||
       (hit.action === 'other' && !tab.currentQuery && !tab.currentToolDomain))
   if (repeat) {
-    await setTab(d.tabId, { ...tab, currentNormUrl: normUrl })
+    await setTab(d.tabId, {
+      ...tab,
+      currentNormUrl: normUrl,
+      ...(hit.action === 'keyword' && hitKeywords.length
+        ? { currentQuery: hitKeywords[0].key, currentToolKeywords: hitKeywords.map((k) => k.key) }
+        : {}),
+    })
     return
   }
 
@@ -254,37 +266,53 @@ async function handleToolPage(
   }
 
   if (hit.action === 'keyword') {
-    const kw = hit.keyword!
     const last = tab.lastToolKeyword
     // 同一标签里当天回到刚才查过的关键词页（后退、或点工具里的链接）：同一次研究，复用原来那次查询，不重复计数
     const sameDay = last?.ts !== undefined && startOfDay(last.ts) === startOfDay(now)
-    if (last && sameDay && last.tool === toolId && last.key === kw.key) {
-      await setTab(d.tabId, { ...tabBase, currentVisitId: last.visitId, currentQuery: kw.key })
+    const lastSeenKeys = new Set(
+      last && sameDay && last.tool === toolId ? (last.keys?.length ? last.keys : [last.key]) : [],
+    )
+    const toRecord = newKeywords.filter((k) => !lastSeenKeys.has(k.key))
+    const allKeys = hitKeywords.map((k) => k.key)
+    if (toRecord.length === 0) {
+      await setTab(d.tabId, {
+        ...tabBase,
+        currentVisitId: last?.visitId ?? tab.currentVisitId,
+        currentQuery: hitKeywords[0]?.key ?? last?.key,
+        currentToolKeywords: allKeys,
+      })
       return
     }
-    const id = await addVisit({
-      ...base,
-      toolKeyword: kw.key,
-      sourceVisitId: tab.currentVisitId ?? opener?.currentVisitId,
-      viaConfidence: 'none',
-    })
     const recentSite =
       global.lastSite && now - global.lastSite.ts <= inferWindowMs ? global.lastSite.domain : undefined
-    // 从域名分析页（同标签或新标签）点进关键词、或从种子词页点进/复制查词：记录来源域名与衍生关系
-    const copied = global.recentCopiedKeywords?.find((x) => x.key === kw.key && now - x.ts <= inferWindowMs)
     const openerParent = opener?.currentTool === toolId && !opener.currentToolDomain ? opener.currentQuery : undefined
-    const parent = openerParent ?? (copied?.seed && copied.seed !== kw.key ? copied.seed : undefined)
-    const fromDomain =
-      hit.fromDomain ?? opener?.currentToolDomain ?? tab.currentToolDomain ?? copied?.fromDomain ?? recentSite
-    await upsertToolKeyword(kw.key, kw.display, now, toolId, fromDomain, parent)
+    let lastVisitId: number | undefined
+    for (const kw of toRecord) {
+      const id = await addVisit({
+        ...base,
+        toolKeyword: kw.key,
+        sourceVisitId: tab.currentVisitId ?? opener?.currentVisitId,
+        viaConfidence: 'none',
+      })
+      lastVisitId = id
+      // 从域名分析页（同标签或新标签）点进关键词、或从种子词页点进/复制查词：记录来源域名与衍生关系
+      const copied = global.recentCopiedKeywords?.find((x) => x.key === kw.key && now - x.ts <= inferWindowMs)
+      const parent = openerParent ?? (copied?.seed && copied.seed !== kw.key ? copied.seed : undefined)
+      const fromDomain =
+        hit.fromDomain ?? opener?.currentToolDomain ?? tab.currentToolDomain ?? copied?.fromDomain ?? recentSite
+      await upsertToolKeyword(kw.key, kw.display, now, toolId, fromDomain, parent)
+    }
+    const primary = toRecord[toRecord.length - 1]
     // 工具里查的词也算「最近研究的词」，标记来源工具，避免串入 Google 搜索轨迹
-    await setGlobal({ ...global, lastSearch: { query: kw.key, ts: now, tool: toolId } })
+    await setGlobal({ ...global, lastSearch: { query: primary.key, ts: now, tool: toolId } })
+    const mergedKeys = [...new Set([...lastSeenKeys, ...allKeys])].slice(-50)
     // currentQuery 让工具内的跳转（点进网站分析）按「从关键词页过来」确认
     await setTab(d.tabId, {
       ...tabBase,
-      currentVisitId: id,
-      currentQuery: kw.key,
-      lastToolKeyword: { tool: toolId, key: kw.key, visitId: id, ts: now },
+      currentVisitId: lastVisitId,
+      currentQuery: primary.key,
+      currentToolKeywords: allKeys,
+      lastToolKeyword: { tool: toolId, key: primary.key, keys: mergedKeys, visitId: lastVisitId!, ts: now },
       accumulatedDwellMs: 0,
     })
     await syncActiveFocusForTab(d.tabId, now)

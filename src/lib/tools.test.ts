@@ -147,11 +147,34 @@ describe('parseToolUrl', () => {
       tool: { id: 'gtrends' },
       action: 'keyword',
       keyword: { key: 'ai avatar' },
+      keywords: [
+        { key: 'ai avatar', display: 'ai avatar' },
+        { key: 'heygen', display: 'heygen' },
+      ],
+    })
+    expect(parseToolUrl('https://trends.google.com/explore?geo=US&q=video%2Cmusic%2C%2Fm%2F01234')).toMatchObject({
+      tool: { id: 'gtrends' },
+      action: 'keyword',
+      keyword: { key: 'video' },
+      keywords: [
+        { key: 'video', display: 'video' },
+        { key: 'music', display: 'music' },
+      ],
     })
     expect(parseToolUrl('https://app.ahrefs.com/keywords-explorer/google/us/overview?keyword=ai%20pdf')).toMatchObject({
       tool: { id: 'ahrefs' },
       action: 'keyword',
       keyword: { key: 'ai pdf' },
+      keywords: [{ key: 'ai pdf', display: 'ai pdf' }],
+    })
+    expect(parseToolUrl('https://app.ahrefs.com/keywords-explorer/google/us/overview?keywords=ai%20pdf,pdf%20chat')).toMatchObject({
+      tool: { id: 'ahrefs' },
+      action: 'keyword',
+      keyword: { key: 'ai pdf' },
+      keywords: [
+        { key: 'ai pdf', display: 'ai pdf' },
+        { key: 'pdf chat', display: 'pdf chat' },
+      ],
     })
     expect(parseToolUrl('https://app.ahrefs.com/v2-site-explorer/overview?target=https://suno.com/')).toMatchObject({
       tool: { id: 'ahrefs' },

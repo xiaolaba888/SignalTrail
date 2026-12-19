@@ -1,7 +1,7 @@
 {
   "name": "signaltrail",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "SignalTrail（寻迹）— 自动记录研究过的网站与 Google 关键词，还原发现路径的 Chrome 扩展",
   "type": "module",
   "scripts": {

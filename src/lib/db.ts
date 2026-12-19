@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
-import type { Favorite, Keyword, Visit, Website } from './types'
+import { DEFAULT_SETTINGS, type Favorite, type Keyword, type Settings, type Visit, type Website } from './types'
 
 /**
  * IndexedDB 存储层。后台、弹窗、看板同属扩展源，共用这一个库。
@@ -385,17 +385,71 @@ export async function allFavorites(): Promise<Favorite[]> {
   return (await getDB()).getAll('favorites')
 }
 
-/** 全量导出，用于备份 / 迁移 */
-export async function exportAll() {
-  const db = await getDB()
+/** 可随备份跨浏览器迁移的配置项（排除临时暂停时间与上次导出时间） */
+export type PortableSettings = Pick<
+  Settings,
+  'excludeDomains' | 'inferWindowMinutes' | 'dailyGoalKeywords' | 'dailyGoalSites'
+>
+
+function pickPortableSettings(raw: Partial<Settings> | undefined): PortableSettings | undefined {
+  if (!raw) return undefined
+  const out: Partial<PortableSettings> = {}
+  if (Array.isArray(raw.excludeDomains)) {
+    out.excludeDomains = [...new Set(raw.excludeDomains.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim().toLowerCase()))]
+  }
+  if (typeof raw.inferWindowMinutes === 'number' && Number.isInteger(raw.inferWindowMinutes) && raw.inferWindowMinutes >= 1 && raw.inferWindowMinutes <= 240) {
+    out.inferWindowMinutes = raw.inferWindowMinutes
+  }
+  if (typeof raw.dailyGoalKeywords === 'number' && Number.isInteger(raw.dailyGoalKeywords) && raw.dailyGoalKeywords >= 1 && raw.dailyGoalKeywords <= 500) {
+    out.dailyGoalKeywords = raw.dailyGoalKeywords
+  }
+  if (typeof raw.dailyGoalSites === 'number' && Number.isInteger(raw.dailyGoalSites) && raw.dailyGoalSites >= 1 && raw.dailyGoalSites <= 500) {
+    out.dailyGoalSites = raw.dailyGoalSites
+  }
+  if (
+    out.excludeDomains === undefined &&
+    out.inferWindowMinutes === undefined &&
+    out.dailyGoalKeywords === undefined &&
+    out.dailyGoalSites === undefined
+  ) {
+    return undefined
+  }
   return {
-    app: 'signaltrail',
+    excludeDomains: out.excludeDomains ?? [...DEFAULT_SETTINGS.excludeDomains],
+    inferWindowMinutes: out.inferWindowMinutes ?? DEFAULT_SETTINGS.inferWindowMinutes,
+    dailyGoalKeywords: out.dailyGoalKeywords ?? DEFAULT_SETTINGS.dailyGoalKeywords,
+    dailyGoalSites: out.dailyGoalSites ?? DEFAULT_SETTINGS.dailyGoalSites,
+  }
+}
+
+async function readLocalSettings(): Promise<Settings | undefined> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return undefined
+  const r = await chrome.storage.local.get('settings')
+  return { ...DEFAULT_SETTINGS, ...((r.settings as Partial<Settings> | undefined) ?? {}) }
+}
+
+/** 全量导出，用于备份 / 跨浏览器迁移（单只读事务保证四表快照一致，并附带可迁移设置） */
+export async function exportAll(settingsOverride?: Partial<Settings>) {
+  const db = await getDB()
+  const tx = db.transaction(['visits', 'websites', 'keywords', 'favorites'], 'readonly')
+  const [visits, websites, keywords, favorites] = await Promise.all([
+    tx.objectStore('visits').getAll(),
+    tx.objectStore('websites').getAll(),
+    tx.objectStore('keywords').getAll(),
+    tx.objectStore('favorites').getAll(),
+    tx.done,
+  ])
+  const rawSettings = settingsOverride ?? (await readLocalSettings())
+  const settings = pickPortableSettings(rawSettings)
+  return {
+    app: 'signaltrail' as const,
     dbVersion: DB_VERSION,
     exportedAt: new Date().toISOString(),
-    visits: await db.getAll('visits'),
-    websites: await db.getAll('websites'),
-    keywords: await db.getAll('keywords'),
-    favorites: await db.getAll('favorites'),
+    visits,
+    websites,
+    keywords,
+    favorites,
+    ...(settings ? { settings } : {}),
   }
 }
 
@@ -410,6 +464,7 @@ export interface Backup {
   websites: Website[]
   keywords: Keyword[]
   favorites: Favorite[]
+  settings?: PortableSettings
 }
 
 /** merge：与现有数据合并；replace：先清空再导入 */
@@ -421,6 +476,7 @@ export interface ImportResult {
   websites: number
   keywords: number
   favorites: number
+  settingsImported?: boolean
 }
 
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null
@@ -436,6 +492,7 @@ export function parseBackup(data: unknown): Backup {
     if (!Array.isArray(v)) throw new Error(`备份中的 ${k} 不是数组`)
     return v.filter((x): x is Record<string, unknown> => isObj(x) && ok(x)) as T[]
   }
+  const settings = isObj(data.settings) ? pickPortableSettings(data.settings as Partial<Settings>) : undefined
   return {
     app: 'signaltrail',
     dbVersion: typeof data.dbVersion === 'number' ? data.dbVersion : undefined,
@@ -444,6 +501,7 @@ export function parseBackup(data: unknown): Backup {
     websites: arr<Website>('websites', (x) => typeof x.domain === 'string'),
     keywords: arr<Keyword>('keywords', (x) => typeof x.key === 'string'),
     favorites: arr<Favorite>('favorites', (x) => typeof x.id === 'string'),
+    ...(settings ? { settings } : {}),
   }
 }
 
@@ -476,7 +534,7 @@ export function mergeWebsite(cur: Website | undefined, inc: Website): Website {
   }
 }
 
-/** 合并关键词。display / fromDomain 跟随更早的首次搜索，计数取较大值 */
+/** 合并关键词。display / fromDomain / parentKey 跟随更早的首次搜索，计数取较大值 */
 export function mergeKeyword(cur: Keyword | undefined, inc: Keyword): Keyword {
   if (!cur) return inc
   const incEarlier = (inc.firstSeen ?? Infinity) < (cur.firstSeen ?? Infinity)
@@ -487,11 +545,69 @@ export function mergeKeyword(cur: Keyword | undefined, inc: Keyword): Keyword {
     ...first,
     display: first.display || other.display,
     fromDomain: first.fromDomain ?? other.fromDomain,
+    parentKey: first.parentKey ?? other.parentKey,
     firstSeen: minDef(cur.firstSeen, inc.firstSeen)!,
     lastSeen: maxDef(cur.lastSeen, inc.lastSeen)!,
     searchCount: Math.max(cur.searchCount ?? 0, inc.searchCount ?? 0),
     toolCount: maxDef(cur.toolCount, inc.toolCount),
     tools: cur.tools || inc.tools ? [...new Set([...(cur.tools ?? []), ...(inc.tools ?? [])])] : undefined,
+  }
+}
+
+/**
+ * 幂等合并机会池收藏条目：
+ * - 状态/标题/链接以较新 ts 为准，但不拿空值覆盖已有值
+ * - 备注保留较新的非空备注，避免旧备份清空新备注
+ * - 标签取去重并集，上下文补齐缺失字段
+ */
+export function mergeFavorite(cur: Favorite | undefined, inc: Favorite): Favorite {
+  if (!cur) return inc
+  const incNewer = inc.ts > cur.ts
+  const newer = incNewer ? inc : cur
+  const older = incNewer ? cur : inc
+  const tags = [...new Set([...(cur.tags ?? []), ...(inc.tags ?? [])])]
+  const newerNote = newer.note?.trim() ? newer.note : undefined
+  const olderNote = older.note?.trim() ? older.note : undefined
+  const mergedContext = {
+    ...(older.context ?? {}),
+    ...(newer.context ?? {}),
+    viaQuery: newer.context?.viaQuery ?? older.context?.viaQuery,
+    viaConfidence: newer.context?.viaConfidence ?? older.context?.viaConfidence,
+    fromDomain: newer.context?.fromDomain ?? older.context?.fromDomain,
+  }
+  return {
+    ...older,
+    ...newer,
+    ts: Math.max(cur.ts, inc.ts),
+    title: newer.title || older.title,
+    url: newer.url || older.url,
+    status: newer.status ?? older.status,
+    note: newerNote ?? olderNote,
+    tags: tags.length > 0 ? tags : undefined,
+    context: mergedContext,
+  }
+}
+
+/** 幂等合并可迁移设置：merge 时排除域名取并集，其余字段在当前仍为默认值时采用备份值 */
+export function mergeSettings(cur: Settings, inc: PortableSettings, mode: ImportMode): Settings {
+  if (mode === 'replace') {
+    return {
+      ...cur,
+      excludeDomains: [...inc.excludeDomains],
+      inferWindowMinutes: inc.inferWindowMinutes,
+      dailyGoalKeywords: inc.dailyGoalKeywords,
+      dailyGoalSites: inc.dailyGoalSites,
+    }
+  }
+  return {
+    ...cur,
+    excludeDomains: [...new Set([...cur.excludeDomains, ...inc.excludeDomains])],
+    inferWindowMinutes:
+      cur.inferWindowMinutes === DEFAULT_SETTINGS.inferWindowMinutes ? inc.inferWindowMinutes : cur.inferWindowMinutes,
+    dailyGoalKeywords:
+      cur.dailyGoalKeywords === DEFAULT_SETTINGS.dailyGoalKeywords ? inc.dailyGoalKeywords : cur.dailyGoalKeywords,
+    dailyGoalSites:
+      cur.dailyGoalSites === DEFAULT_SETTINGS.dailyGoalSites ? inc.dailyGoalSites : cur.dailyGoalSites,
   }
 }
 
@@ -522,6 +638,7 @@ export function planVisits(
 
 /**
  * 导入 exportAll 生成的备份。访问会重新分配 id，sourceVisitId 随之重映射（找不到来源时去掉）。
+ * merge 模式下全表幂等：重复导入同一份备份不会重复记录、不会翻倍计数、不会覆盖较新的机会池备注/标签。
  */
 export async function importAll(data: unknown, mode: ImportMode = 'merge'): Promise<ImportResult> {
   const b = parseBackup(data)
@@ -538,6 +655,9 @@ export async function importAll(data: unknown, mode: ImportMode = 'merge'): Prom
 
   const visits = tx.objectStore('visits')
   const existing = mode === 'replace' ? [] : await visits.getAll()
+  const existingByKey = new Map<string, Visit>()
+  for (const v of existing) existingByKey.set(visitKey(v), v)
+
   const { toAdd, skipped } = planVisits(existing, b.visits)
   const idMap = new Map<number, number | undefined>(skipped)
   const added: { newId: number; v: Visit; oldSource?: number }[] = []
@@ -553,6 +673,21 @@ export async function importAll(data: unknown, mode: ImportMode = 'merge'): Prom
     if (src !== undefined) await visits.put({ ...a.v, id: a.newId, sourceVisitId: src })
   }
 
+  // 对已存在但被跳过的访问，幂等回填后补齐的 title 与更大的 dwellMs
+  if (mode === 'merge') {
+    for (const v of b.visits) {
+      const cur = existingByKey.get(visitKey(v))
+      if (!cur) continue
+      const nextTitle = cur.title || v.title
+      const nextDwell = maxDef(cur.dwellMs, v.dwellMs)
+      if (nextTitle !== cur.title || nextDwell !== cur.dwellMs) {
+        const updated = { ...cur, title: nextTitle, dwellMs: nextDwell }
+        existingByKey.set(visitKey(v), updated)
+        await visits.put(updated)
+      }
+    }
+  }
+
   const websites = tx.objectStore('websites')
   for (const w of b.websites) await websites.put(mergeWebsite(await websites.get(w.domain), w))
   const keywords = tx.objectStore('keywords')
@@ -564,9 +699,11 @@ export async function importAll(data: unknown, mode: ImportMode = 'merge'): Prom
     const siteVisits = new Map<string, number>()
     const siteAnalyzed = new Map<string, number>()
     const kwSearches = new Map<string, number>()
+    const kwTools = new Map<string, number>()
     for (const v of mergedVisits) {
       if (v.tool) {
         if (v.toolDomain) siteAnalyzed.set(v.toolDomain, (siteAnalyzed.get(v.toolDomain) ?? 0) + 1)
+        if (v.toolKeyword) kwTools.set(v.toolKeyword, (kwTools.get(v.toolKeyword) ?? 0) + 1)
       } else if (v.query) {
         kwSearches.set(v.query, (kwSearches.get(v.query) ?? 0) + 1)
       } else {
@@ -585,11 +722,26 @@ export async function importAll(data: unknown, mode: ImportMode = 'merge'): Prom
       const k = await keywords.get(key)
       if (k && k.searchCount < count) await keywords.put({ ...k, searchCount: count })
     }
+    for (const [key, count] of kwTools) {
+      const k = await keywords.get(key)
+      if (k && (k.toolCount ?? 0) < count) await keywords.put({ ...k, toolCount: count })
+    }
   }
 
   const favorites = tx.objectStore('favorites')
-  for (const f of b.favorites) await favorites.put(f)
+  for (const f of b.favorites) {
+    if (mode === 'replace') await favorites.put(f)
+    else await favorites.put(mergeFavorite(await favorites.get(f.id), f))
+  }
   await tx.done
+
+  let settingsImported = false
+  if (b.settings && typeof chrome !== 'undefined' && chrome.storage?.local) {
+    const cur = (await readLocalSettings()) ?? { ...DEFAULT_SETTINGS }
+    const merged = mergeSettings(cur, b.settings, mode)
+    await chrome.storage.local.set({ settings: merged })
+    settingsImported = true
+  }
 
   return {
     visitsAdded: toAdd.length,
@@ -597,6 +749,7 @@ export async function importAll(data: unknown, mode: ImportMode = 'merge'): Prom
     websites: b.websites.length,
     keywords: b.keywords.length,
     favorites: b.favorites.length,
+    settingsImported,
   }
 }
 

@@ -36,8 +36,10 @@ export type ToolAction = 'keyword' | 'site' | 'other'
 export interface ToolHit {
   tool: ToolDef
   action: ToolAction
-  /** action=keyword：查询的关键词 */
+  /** action=keyword：主查询关键词（多词对比时为第一个） */
   keyword?: { key: string; display: string }
+  /** action=keyword：全部查询关键词（如 Google Trends 多词对比 ?q=video,music） */
+  keywords?: { key: string; display: string }[]
   /** action=site：被分析网站的档案键（可注册域名） */
   domain?: string
   /** action=keyword 时 URL 里自带的来源域名（如 Semrush SERP 快照 ?phrase=...&domain=...） */
@@ -138,30 +140,42 @@ function parseSemrushUrl(u: URL, tool: ToolDef): ToolHit {
   return { tool, action: 'other', route }
 }
 
-function makeKeywordHit(tool: ToolDef, rawKw: string, route: string, fromDomain?: string): ToolHit | null {
-  const clean = rawKw.replace(/\s+/g, ' ').trim()
-  if (!clean || clean === '*') return null
-  const key = normalizeQuery(clean)
-  if (!key) return null
+function makeKeywordsHit(tool: ToolDef, rawList: string[], route: string, fromDomain?: string): ToolHit | null {
+  const keywords: { key: string; display: string }[] = []
+  const seen = new Set<string>()
+  for (const rawKw of rawList) {
+    const clean = rawKw.replace(/\s+/g, ' ').trim()
+    if (!clean || clean === '*') continue
+    const key = normalizeQuery(clean)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    keywords.push({ key, display: clean })
+  }
+  if (!keywords.length) return null
   return {
     tool,
     action: 'keyword',
-    keyword: { key, display: clean },
+    keyword: keywords[0],
+    keywords,
     ...(fromDomain ? { fromDomain } : {}),
     route,
   }
+}
+
+function makeKeywordHit(tool: ToolDef, rawKw: string, route: string, fromDomain?: string): ToolHit | null {
+  return makeKeywordsHit(tool, [rawKw], route, fromDomain)
 }
 
 function parseGoogleTrendsUrl(u: URL, tool: ToolDef): ToolHit {
   const route = u.pathname
   const rawQ = u.searchParams.get('q') ?? ''
   // 多词对比用逗号分隔，过滤掉 Google Knowledge Graph 实体 ID（如 /m/01234）
-  const first = rawQ
+  const terms = rawQ
     .split(',')
     .map((s) => s.trim())
-    .find((s) => s && !s.startsWith('/m/') && !s.startsWith('/g/'))
-  if (first) {
-    const hit = makeKeywordHit(tool, first, route)
+    .filter((s) => s && !s.startsWith('/m/') && !s.startsWith('/g/'))
+  if (terms.length) {
+    const hit = makeKeywordsHit(tool, terms, route)
     if (hit) return hit
   }
   return { tool, action: 'other', route }
@@ -172,8 +186,8 @@ function parseAhrefsUrl(u: URL, tool: ToolDef): ToolHit {
   const lower = route.toLowerCase()
   const params = u.searchParams
   if (lower.includes('keywords-explorer')) {
-    const rawKw = (params.get('keyword') ?? params.get('keywords') ?? '').split(',')[0] ?? ''
-    const hit = makeKeywordHit(tool, rawKw, route)
+    const rawList = (params.get('keyword') ?? params.get('keywords') ?? '').split(',')
+    const hit = makeKeywordsHit(tool, rawList, route)
     if (hit) return hit
     return { tool, action: 'other', route }
   }

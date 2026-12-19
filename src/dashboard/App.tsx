@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { exportAll } from '../lib/db'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { exportAll, importAll } from '../lib/db'
 import { addDays, DAY_MS, formatDay, startOfDay } from '../lib/stats'
 import { DEFAULT_SETTINGS, type Settings } from '../lib/types'
 import { useAllData, useAllVisits, useDayVisits } from './data'
@@ -40,19 +40,27 @@ function go(hash: string, sel?: string) {
   location.hash = sel ? `${hash}/${encodeURIComponent(sel)}` : hash
 }
 
-async function download(onExported?: () => void) {
+async function downloadBackup(): Promise<{ visits: number; websites: number; keywords: number; favorites: number }> {
   const data = await exportAll()
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
+  a.href = url
   a.download = `signaltrail-${formatDay(Date.now())}.json`
+  document.body.appendChild(a)
   a.click()
-  URL.revokeObjectURL(a.href)
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   // 记录最近导出时间，消除 7 天未备份提醒
   const r = await chrome.storage.local.get('settings')
   const cur: Settings = { ...DEFAULT_SETTINGS, ...((r.settings as Partial<Settings> | undefined) ?? {}) }
   await chrome.storage.local.set({ settings: { ...cur, lastExportedAt: Date.now() } })
-  onExported?.()
+  return {
+    visits: data.visits.length,
+    websites: data.websites.length,
+    keywords: data.keywords.length,
+    favorites: data.favorites.length,
+  }
 }
 
 export function App() {
@@ -62,6 +70,9 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [shareOpen, setShareOpen] = useState(false)
   const [dismissBackupTip, setDismissBackupTip] = useState(false)
+  const [transferBusy, setTransferBusy] = useState(false)
+  const [transferNotice, setTransferNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const importFileRef = useRef<HTMLInputElement>(null)
   const { data, reload } = useAllData()
   const { visits, reload: reloadDayVisits } = useDayVisits(day)
   const needsAllVisits =
@@ -73,6 +84,45 @@ export function App() {
     void reloadDayVisits()
     if (needsAllVisits) void reloadAllVisits()
   }, [reload, reloadDayVisits, reloadAllVisits, needsAllVisits])
+
+  const handleExport = async () => {
+    if (transferBusy) return
+    setTransferBusy(true)
+    setTransferNotice(null)
+    try {
+      const counts = await downloadBackup()
+      refreshAll()
+      setTransferNotice({
+        kind: 'ok',
+        text: `已导出 JSON 备份：访问 ${counts.visits} 条，网站 ${counts.websites}，关键词 ${counts.keywords}，机会池 ${counts.favorites}（含排除域名与目标设置）`,
+      })
+    } catch (e) {
+      setTransferNotice({ kind: 'err', text: `导出失败：${(e as Error).message}` })
+    } finally {
+      setTransferBusy(false)
+    }
+  }
+
+  const handleImportFile = async (file: File) => {
+    if (transferBusy) return
+    setTransferBusy(true)
+    setTransferNotice(null)
+    try {
+      const raw: unknown = JSON.parse(await file.text())
+      const r = await importAll(raw, 'merge')
+      refreshAll()
+      setTransferNotice({
+        kind: 'ok',
+        text: `导入完成（幂等合并）：新增访问 ${r.visitsAdded} 条（跳过重复 ${r.visitsSkipped} 条），网站 ${r.websites}，关键词 ${r.keywords}，机会池 ${r.favorites}${r.settingsImported ? '，已合并设置' : ''}`,
+      })
+    } catch (e) {
+      const msg = e instanceof SyntaxError ? '文件不是有效的 JSON' : (e as Error).message
+      setTransferNotice({ kind: 'err', text: `导入失败：${msg}` })
+    } finally {
+      setTransferBusy(false)
+      if (importFileRef.current) importFileRef.current.value = ''
+    }
+  }
 
   useEffect(() => {
     const onHash = () => {
@@ -140,7 +190,18 @@ export function App() {
             <button onClick={() => setShareOpen(true)} title="生成今日研究打卡卡片，分享到群里互相激励">🎴 晒战绩</button>
             <button onClick={() => setSearchOpen(true)} title="跨天全局搜索（按 / 或 Ctrl+Shift+K）">🔍 搜索</button>
             <button onClick={refreshAll} title="刷新最新统计数据">刷新</button>
-            <button onClick={() => void download(refreshAll)} title="导出全部数据为 JSON">导出</button>
+            <button disabled={transferBusy} onClick={() => importFileRef.current?.click()} title="从 JSON 备份幂等合并导入（重复导入不会翻倍；替换模式请前往设置页）">导入</button>
+            <input
+              ref={importFileRef}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) void handleImportFile(f)
+              }}
+            />
+            <button disabled={transferBusy} onClick={() => void handleExport()} title="导出全部数据与设置为 JSON 备份">导出</button>
             <button onClick={() => void chrome.runtime.openOptionsPage()} title="排除域名、推测窗口、导入与清空数据">设置</button>
           </div>
         </div>
@@ -154,6 +215,19 @@ export function App() {
         </nav>
       </header>
 
+      {transferNotice && (
+        <div
+          className="card row"
+          style={{
+            marginBottom: 14,
+            borderLeft: `4px solid ${transferNotice.kind === 'ok' ? 'var(--confirmed)' : 'var(--inferred)'}`,
+          }}
+        >
+          <span className="grow small">{transferNotice.text}</span>
+          <button className="small" onClick={() => setTransferNotice(null)}>知道了</button>
+        </div>
+      )}
+
       {showBackupTip && (
         <div className="card backup-banner row" style={{ marginBottom: 14 }}>
           <span className="grow small">
@@ -161,7 +235,7 @@ export function App() {
               ? `距离上次备份已超过 7 天（上次：${formatDay(data!.settings.lastExportedAt)}），数据仅存在本地浏览器，建议导出 JSON 备份。`
               : '你的调研数据仅保存在本地浏览器，建议定期导出 JSON 备份以防清理缓存丢失。'}
           </span>
-          <button className="primary small" onClick={() => void download(refreshAll)}>立即备份</button>
+          <button className="primary small" disabled={transferBusy} onClick={() => void handleExport()}>立即备份</button>
           <button className="small" onClick={() => setDismissBackupTip(true)}>稍后</button>
         </div>
       )}

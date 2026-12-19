@@ -171,8 +171,10 @@ export interface TabState {
   currentTool?: string
   /** 当前工具页正在分析的网站 */
   currentToolDomain?: string
+  /** 当前工具页正在查询/对比的关键词列表（如 Google Trends 多词对比） */
+  currentToolKeywords?: string[]
   /** 本标签最近一次工具关键词页，同一天内后退回到它时复用，不重复计数 */
-  lastToolKeyword?: { tool: string; key: string; visitId: number; ts?: number }
+  lastToolKeyword?: { tool: string; key: string; keys?: string[]; visitId: number; ts?: number }
   /** 刚在工具列表里点了某行的域名：等待随后的网站分析跳转来配对 */
   pendingRowClick?: { key: string; display: string; domain: string; seed?: string; ts: number }
 }

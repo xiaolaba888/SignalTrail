@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { clearAll, importAll, type ImportMode } from '../lib/db'
-import { NOISE_PRESETS } from '../lib/stats'
+import { clearAll, exportAll, importAll, type ImportMode } from '../lib/db'
+import { formatDay, NOISE_PRESETS } from '../lib/stats'
 import { DEFAULT_SETTINGS, type Settings } from '../lib/types'
 
 const MIN_WINDOW = 1
@@ -113,6 +113,34 @@ export function App() {
     setStatus(null)
   }
 
+  const onExport = async () => {
+    setBusy(true)
+    setDataStatus(null)
+    try {
+      const data = await exportAll()
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `signaltrail-${formatDay(Date.now())}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      const r = await chrome.storage.local.get('settings')
+      const cur: Settings = { ...DEFAULT_SETTINGS, ...((r.settings as Partial<Settings> | undefined) ?? {}) }
+      await chrome.storage.local.set({ settings: { ...cur, lastExportedAt: Date.now() } })
+      setDataStatus({
+        kind: 'ok',
+        text: `已导出 JSON 备份：访问 ${data.visits.length} 条，网站 ${data.websites.length}，关键词 ${data.keywords.length}，机会池 ${data.favorites.length}`,
+      })
+    } catch (e) {
+      setDataStatus({ kind: 'err', text: `导出失败：${(e as Error).message}` })
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const onFile = async (file: File) => {
     setBusy(true)
     setDataStatus(null)
@@ -120,9 +148,12 @@ export function App() {
       const data: unknown = JSON.parse(await file.text())
       if (mode === 'replace' && !confirm('替换模式会先清空现有全部记录，再导入备份。确定继续？')) return
       const r = await importAll(data, mode)
+      if (r.settingsImported) {
+        apply(await loadSettings())
+      }
       setDataStatus({
         kind: 'ok',
-        text: `导入完成：新增访问 ${r.visitsAdded} 条（跳过重复 ${r.visitsSkipped} 条），网站 ${r.websites}，关键词 ${r.keywords}，收藏 ${r.favorites}`,
+        text: `导入完成：新增访问 ${r.visitsAdded} 条（跳过重复 ${r.visitsSkipped} 条），网站 ${r.websites}，关键词 ${r.keywords}，机会池 ${r.favorites}${r.settingsImported ? '，已合并设置' : ''}`,
       })
     } catch (e) {
       const msg = e instanceof SyntaxError ? '文件不是有效的 JSON' : (e as Error).message
@@ -253,14 +284,17 @@ export function App() {
       <section className="card">
         <h2>数据</h2>
         <div className="muted small">
-          导出备份在看板右上角的「导出」。导入时同一 URL、同一时间的访问视为重复并跳过，网站和关键词的计数取较大值，重复导入不会翻倍。
+          导出包含访问、网站、关键词、机会池及可迁移设置（排除域名、推测窗口、每日目标）。合并模式全表幂等：同一 URL、同一时间的访问跳过并回填标题/停留时长，计数取较大值并重算下限，机会池按较新时间合并且保留备注与标签并集，重复导入不会翻倍或丢数据。
         </div>
         <div className="actions">
+          <button disabled={busy} onClick={() => void onExport()}>
+            导出 JSON 备份
+          </button>
           <select value={mode} onChange={(e) => setMode(e.target.value as ImportMode)} disabled={busy}>
-            <option value="merge">合并到现有数据</option>
+            <option value="merge">合并到现有数据（幂等）</option>
             <option value="replace">替换现有数据</option>
           </select>
-          <button disabled={busy} onClick={() => fileRef.current?.click()}>
+          <button className="primary" disabled={busy} onClick={() => fileRef.current?.click()}>
             导入 JSON 备份
           </button>
           <input

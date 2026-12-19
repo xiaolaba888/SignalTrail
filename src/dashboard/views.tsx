@@ -1614,11 +1614,14 @@ export function Favorites({ all, reload, goSite, goKeyword }: {
   const downloadCsv = () => {
     const csv = opportunitiesToCsv(list)
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
+    a.href = url
     a.download = `signaltrail-opportunities-${formatDay(Date.now())}.csv`
+    document.body.appendChild(a)
     a.click()
-    URL.revokeObjectURL(a.href)
+    a.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   return (

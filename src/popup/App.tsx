@@ -300,7 +300,7 @@ export function App() {
                 <span className="badge tool">{cur.tool.tool.name}</span>
                 <span className="title ellipsis">
                   {cur.tool.action === 'site' ? <>正在分析 {cur.tool.domain}</>
-                    : cur.tool.action === 'keyword' ? <>查关键词 {cur.tool.keyword?.display}</>
+                    : cur.tool.action === 'keyword' ? <>查关键词 {cur.tool.keywords?.map((k) => k.display).join(' / ') ?? cur.tool.keyword?.display}</>
                     : '发现榜单 / 工具页'}
                 </span>
               </div>

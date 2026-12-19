@@ -2,9 +2,10 @@ import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   addVisit, allKeywords, allWebsites, clearAll, exportAll, getDB, getFavorite, importAll,
-  mergeKeyword, mergeWebsite, parseBackup, patchFavorite, planVisits, purgeDomainRecords, putFavorite, upsertWebsite,
+  mergeFavorite, mergeKeyword, mergeSettings, mergeWebsite, parseBackup, patchFavorite, planVisits,
+  purgeDomainRecords, putFavorite, upsertWebsite,
 } from './db'
-import type { Keyword, Visit, Website } from './types'
+import { DEFAULT_SETTINGS, type Favorite, type Keyword, type Visit, type Website } from './types'
 
 const v = (p: Partial<Visit>): Visit => ({
   url: 'https://a.com/', normUrl: 'https://a.com/', domain: 'a.com', hostname: 'a.com', title: '', ts: 1,
@@ -44,6 +45,45 @@ describe('合并规则（纯函数）', () => {
     ])
     expect(toAdd.map((x) => x.id)).toEqual([2])
     expect(skipped.get(1)).toBe(7)
+  })
+
+  it('收藏幂等合并：旧备份不覆盖新状态和备注，标签取并集', () => {
+    const newer: Favorite = {
+      id: 'site:a.com', kind: 'site', key: 'a.com', title: 'A New', url: 'https://a.com/', ts: 200,
+      context: { viaQuery: 'ai' }, status: 'ready', note: '准备立项', tags: ['AI视频'],
+    }
+    const older: Favorite = {
+      id: 'site:a.com', kind: 'site', key: 'a.com', title: 'A Old', url: 'https://a.com/', ts: 100,
+      context: { fromDomain: 'b.com' }, status: 'inbox', note: '', tags: ['低KD', 'AI视频'],
+    }
+    const m = mergeFavorite(newer, older)
+    expect(m).toMatchObject({
+      ts: 200,
+      title: 'A New',
+      status: 'ready',
+      note: '准备立项',
+      tags: ['AI视频', '低KD'],
+      context: { viaQuery: 'ai', fromDomain: 'b.com' },
+    })
+    // 重复合并自身完全幂等
+    expect(mergeFavorite(m, m)).toEqual(m)
+  })
+
+  it('设置合并：merge 排除域名取并集且不覆盖本地自定义目标，replace 直接替换', () => {
+    const inc = { excludeDomains: ['noise.com', 'x.com'], inferWindowMinutes: 45, dailyGoalKeywords: 25, dailyGoalSites: 12 }
+    // 新浏览器（全默认）导入备份应采纳备份配置
+    const onFresh = mergeSettings({ ...DEFAULT_SETTINGS }, inc, 'merge')
+    expect(onFresh.excludeDomains).toContain('noise.com')
+    expect(onFresh.inferWindowMinutes).toBe(45)
+    expect(onFresh.dailyGoalKeywords).toBe(25)
+    // 已有自定义目标的浏览器导入备份，不冲掉本地自定义目标
+    const onCustom = mergeSettings({ ...DEFAULT_SETTINGS, dailyGoalKeywords: 30 }, inc, 'merge')
+    expect(onCustom.dailyGoalKeywords).toBe(30)
+    expect(onCustom.excludeDomains).toContain('noise.com')
+    // replace 模式直接覆盖
+    const replaced = mergeSettings({ ...DEFAULT_SETTINGS, dailyGoalKeywords: 30 }, inc, 'replace')
+    expect(replaced.dailyGoalKeywords).toBe(25)
+    expect(replaced.excludeDomains).toEqual(['noise.com', 'x.com'])
   })
 })
 
@@ -104,6 +144,44 @@ describe('importAll（fake-indexeddb）', () => {
     })
     expect((await allWebsites())[0].visitCount).toBe(3)
     expect((await allKeywords())[0].searchCount).toBe(2)
+  })
+
+  it('幂等细节：重复访问回填 title/dwellMs、工具查词 toolCount 重算下限、旧备份不冲掉新收藏', async () => {
+    await importAll({
+      app: 'signaltrail',
+      visits: [
+        v({ id: 1, url: 'https://a.com/', domain: 'a.com', title: '', ts: 10 }),
+        v({ id: 2, url: 'https://sim.3ue.co/#/research?keyword=ai', domain: '3ue.co', tool: 'sim3ue', toolKeyword: 'ai', ts: 20 }),
+      ],
+      keywords: [k({ key: 'ai', searchCount: 0, toolCount: 1, tools: ['sim3ue'] })],
+      favorites: [
+        { id: 'site:a.com', kind: 'site', key: 'a.com', title: 'A', url: 'https://a.com/', ts: 200, context: {}, status: 'ready', note: '已立项', tags: ['SaaS'] },
+      ],
+    })
+    const r = await importAll({
+      app: 'signaltrail',
+      visits: [
+        v({ id: 1, url: 'https://a.com/', domain: 'a.com', title: 'A Home', dwellMs: 12000, ts: 10 }),
+        v({ id: 2, url: 'https://sem.3ue.co/analytics/?q=ai', domain: '3ue.co', tool: 'sem3ue', toolKeyword: 'ai', ts: 30 }),
+      ],
+      keywords: [k({ key: 'ai', searchCount: 0, toolCount: 1, tools: ['sem3ue'] })],
+      favorites: [
+        { id: 'site:a.com', kind: 'site', key: 'a.com', title: 'A Old', url: 'https://a.com/', ts: 50, context: {}, status: 'inbox', note: '', tags: ['AI'] },
+      ],
+    })
+    expect(r).toMatchObject({ visitsAdded: 1, visitsSkipped: 1 })
+    const exported = await exportAll({ ...DEFAULT_SETTINGS, excludeDomains: ['foo.com'], pausedUntil: 999999, lastExportedAt: 12345 })
+    const aVisit = exported.visits.find((x) => x.url === 'https://a.com/')
+    expect(aVisit).toMatchObject({ title: 'A Home', dwellMs: 12000 })
+    expect(exported.keywords[0].toolCount).toBe(2)
+    expect(exported.keywords[0].tools).toEqual(['sim3ue', 'sem3ue'])
+    expect(exported.favorites[0]).toMatchObject({ status: 'ready', note: '已立项', tags: ['SaaS', 'AI'] })
+    expect(exported.settings).toEqual({
+      excludeDomains: ['foo.com'],
+      inferWindowMinutes: DEFAULT_SETTINGS.inferWindowMinutes,
+      dailyGoalKeywords: DEFAULT_SETTINGS.dailyGoalKeywords,
+      dailyGoalSites: DEFAULT_SETTINGS.dailyGoalSites,
+    })
   })
 
   it('拒绝其他应用的文件且不改动数据', async () => {
