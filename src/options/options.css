@@ -1,0 +1,22 @@
+body { font-size: 16px; line-height: 1.55; }
+.options { max-width: 780px; margin: 0 auto; padding: 28px 24px 56px; display: flex; flex-direction: column; gap: 18px; }
+.options h1 { font-size: 21px; margin: 0; }
+.options h1 .muted { font-weight: 400; font-size: 14px; margin-left: 6px; }
+.options h2 { font-size: 16px; margin: 0 0 4px; }
+.options .small { font-size: 13.5px; }
+.options .card { display: flex; flex-direction: column; gap: 10px; }
+.options label { font-weight: 600; }
+.options textarea {
+  font: 14px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; min-height: 170px; resize: vertical;
+}
+.options input[type='number'] { width: 120px; }
+.options .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.options .ok { color: var(--confirmed); }
+.options .err { color: var(--inferred); }
+.options kbd {
+  display: inline-block; min-width: 78px; text-align: center;
+  padding: 2px 8px; border-radius: 6px;
+  font: 600 12.5px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+}

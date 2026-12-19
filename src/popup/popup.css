@@ -1,0 +1,16 @@
+body { width: 360px; }
+.popup { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.brand { font-weight: 700; letter-spacing: .2px; }
+.brand .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--confirmed); margin-right: 6px; }
+.section-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.target { display: flex; flex-direction: column; gap: 8px; }
+.target .title { font-weight: 600; }
+.popup .stats .num { font-size: 20px; }
+.footer { display: flex; justify-content: space-between; }
+.target .tool-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.popup .stats { grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.popup .stats .stat { padding: 10px 8px; }
+.quick-bar { display: flex; flex-wrap: wrap; gap: 5px; }
+.quick-btn { font-size: 11px; padding: 3px 8px; border-radius: 6px; color: var(--muted); }
+.quick-btn:hover { color: var(--accent); }
+.opp-box { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
